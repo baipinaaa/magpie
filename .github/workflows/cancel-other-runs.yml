@@ -1,0 +1,26 @@
+name: Cancel other runs
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  actions: write
+
+jobs:
+  cancel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cancel other workflow runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          for round in $(seq 1 24); do
+            ids=$(gh api --paginate "repos/${{ github.repository }}/actions/runs?per_page=100" --jq '.workflow_runs[] | select(.id != '${{ github.run_id }}' and .status != "completed" and .name != "Fork Windows Release") | .id')
+            [ -z "$ids" ] && break
+            for id in $ids; do
+              gh api -X POST "repos/${{ github.repository }}/actions/runs/$id/cancel" >/dev/null 2>&1 || true
+            done
+            sleep 5
+          done
