@@ -1,0 +1,87 @@
+name: Fork Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release (e.g., 0.1.7855 — no v prefix)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows-amd64:
+    if: github.repository == 'baipinaaa/magpie'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ github.event.inputs.version }}"
+          fi
+          [[ "$VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || { echo "bad version: $VERSION" >&2; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "TAG=v$VERSION" >> "$GITHUB_ENV"
+
+      - name: Build Windows amd64
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
+          go run ./build/datapack
+          go run ./build/chatpack internal/gateway/chatpage/chat-demo-v0.1.1.zip internal/gateway/chatpage/chat-demo.packed.zip
+          go run ./build/conpty
+          WINVER=$(echo "$VERSION" | sed -E 's/^v//; s/[^0-9.].*//')
+          go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json --arch amd64 --out rsrc \
+            --file-version "${WINVER:-0.0.0}" --product-version "${WINVER:-0.0.0}"
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w" \
+            -o internal/update/launcher-amd64.com ./internal/update/launcher
+          sh build/leandeps.sh .leandeps
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -modfile=.leandeps/go.mod \
+            -tags "production,comlauncher,packedassets,conptypair,grpcnotrace" \
+            -trimpath -ldflags="-s -w -X main.version=$VERSION -H windowsgui" \
+            -o dist/magpie-windows-amd64.exe .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
+            -tags "nogui packedassets conptypair grpcnotrace" \
+            -trimpath -ldflags="-s -w -X main.version=$VERSION" \
+            -o dist/magpie-cli-windows-amd64.exe .
+          rm -f rsrc_windows_*.syso internal/update/launcher-amd64.com
+          cd dist
+          sha256sum magpie-windows-amd64.exe magpie-cli-windows-amd64.exe > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists" >&2
+            exit 1
+          fi
+          gh release create "$TAG" \
+            dist/magpie-windows-amd64.exe \
+            dist/magpie-cli-windows-amd64.exe \
+            dist/SHA256SUMS \
+            --title "magpie v$VERSION" \
+            --notes "magpie v$VERSION — Windows amd64 release" \
+            --latest

@@ -1,0 +1,915 @@
+// node --test site/: the update feed's notes follow the app's language
+// (freecss on Discord). GitHub and the edge cache are stood in for.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import worker from "./worker.js";
+import { readFileSync } from "node:fs";
+import { bucket, sha } from "./r2stub.mjs";
+import { ogImage, page as cardPage, titleOf, NAMES } from "./cards.js";
+
+const EN = "### Features\n\n- One thing (#1)\n\n### Install\n\nDownload it.";
+const ZH = "### 新功能\n\n- 一件事 (#1)";
+const BODIES = {
+  "v0.1.3": `${EN}\n\n<!-- lang:zh -->\n\n${ZH}\n`,
+  "v0.1.2": "### Fixes\n\n- Older, English alone",
+  "v0.1.1": "- first",
+};
+
+const store = new Map();
+globalThis.caches = {
+  default: {
+    match: async (req) => (store.has(req.url) ? new Response(store.get(req.url)) : undefined),
+    put: async (req, res) => void store.set(req.url, await res.text()),
+  },
+};
+// apiDown stands in for GitHub's API limiting the worker's shared IP (#661);
+// pagesDown for github.com itself failing too. seen keeps each API ask's
+// headers.
+let apiDown = false, pagesDown = false;
+// downloadsDown: github.com's download address answering 504 while the
+// API serves the same files (2026-11-08)
+let downloadsDown = false;
+const seen = [];
+const SIG64 = "OT7nCVnsnONdQsBC4rfHcpqouwWLfavkbv3FCdPOBjGTBdHTefDVHQdZe8w1T5nOwlvA/S5a2EiI9zC9yOOcBQ==";
+const FEED = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.1.3</id>
+    <updated>2026-10-03T08:54:51Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/yetone/magpie-releases/releases/tag/v0.1.3"/>
+    <title>magpie v0.1.3</title>
+    <content type="html">&lt;h3&gt;Features&lt;/h3&gt;
+&lt;ul&gt;
+&lt;li&gt;One thing (#1)&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h3&gt;Install&lt;/h3&gt;
+&lt;p&gt;Download it.&lt;/p&gt;
+&lt;h3&gt;新功能&lt;/h3&gt;
+&lt;ul&gt;
+&lt;li&gt;一件事 (#1)&lt;/li&gt;
+&lt;/ul&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.1.2</id>
+    <updated>2026-10-02T08:54:51Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/yetone/magpie-releases/releases/tag/v0.1.2"/>
+    <content type="html">&lt;h3&gt;Fixes&lt;/h3&gt;
+&lt;ul&gt;
+&lt;li&gt;Older, &lt;strong&gt;English&lt;/strong&gt; alone, &lt;code&gt;a &amp;amp;lt; b&lt;/code&gt; &lt;a href=&quot;https://x.dev/&quot;&gt;link&lt;/a&gt;&lt;/li&gt;
+&lt;/ul&gt;</content>
+  </entry>
+</feed>`;
+// what the worker sent PostHog
+const captured = [];
+// what the worker passed on to PostHog for the pages' snippet (relay)
+const relayed = [];
+globalThis.fetch = async (u, init = {}) => {
+  u = String(u);
+  if (u === "https://us.i.posthog.com/i/v0/e/") {
+    captured.push(JSON.parse(init.body));
+    return new Response("{}");
+  }
+  if (/^https:\/\/us(-assets)?\.i\.posthog\.com\//.test(u)) {
+    relayed.push({ u, method: init.method, headers: new Headers(init.headers), body: init.body && (await new Response(init.body).text()) });
+    return new Response("relayed");
+  }
+  if (u.startsWith("https://api.github.com/")) {
+    seen.push(new Headers(init.headers));
+    if (apiDown) return new Response('{"message":"API rate limit exceeded"}', { status: 403 });
+    const asset = u.match(/\/releases\/assets\/(\d+)$/);
+    if (asset) {
+      if (new Headers(init.headers).get("Accept") !== "application/octet-stream") return Response.json({ id: +asset[1] });
+      return new Response(null, { status: 302, headers: { Location: `https://release-assets.githubusercontent.com/a/${asset[1]}?sig=1` } });
+    }
+  } else if (pagesDown) return new Response("unicorn", { status: 503 });
+  if (downloadsDown && u.includes("/releases/download/")) return new Response("", { status: 504 });
+  if (u === "https://release-assets.githubusercontent.com/a/2?sig=1") return new Response("abc  magpie-linux-amd64\n");
+  if (u === "https://github.com/yetone/magpie-releases/releases/latest")
+    return new Response(null, { status: 302, headers: { Location: "https://github.com/yetone/magpie-releases/releases/tag/v0.1.3" } });
+  if (u.endsWith("/releases.atom")) return new Response(FEED);
+  const gh = (tag) => ({ tag_name: tag, body: BODIES[tag], html_url: "https://github.com/r/" + tag, published_at: "2026-10-01T00:00:00Z", draft: false, prerelease: false, assets: [
+      { name: "magpie-linux-amd64", size: 1, browser_download_url: "https://dl/x", url: "https://api.github.com/repos/yetone/magpie-releases/releases/assets/1" },
+      { name: "SHA256SUMS", size: 1, browser_download_url: "https://dl/sums", url: "https://api.github.com/repos/yetone/magpie-releases/releases/assets/2" },
+      { name: "SHA256SUMS.sig", size: 88, browser_download_url: "https://dl/sig", url: "https://api.github.com/repos/yetone/magpie-releases/releases/assets/3" },
+    ] });
+  if (u.endsWith("/releases/tags/v0.1.3")) return Response.json(gh("v0.1.3"));
+  if (u.endsWith("/releases/latest")) return Response.json(gh("v0.1.3"));
+  if (u.includes("/releases?per_page=")) return Response.json(Object.keys(BODIES).map(gh));
+  if (u.endsWith("/SHA256SUMS")) return new Response("abc  magpie-linux-amd64\n");
+  if (u.endsWith("/SHA256SUMS.sig")) return new Response(SIG64 + "\n");
+  return new Response("not found", { status: 404 });
+};
+
+const ctx = { waitUntil: (p) => p };
+const get = async (path) => {
+  const res = await worker.fetch(new Request("https://usemagpie.ai" + path), {}, ctx);
+  assert.equal(res.status, 200, path);
+  return { body: await res.json(), cc: res.headers.get("Cache-Control") };
+};
+
+test("shares: a path no handler knows is a 404, not an exception", async () => {
+  for (const p of ["/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/rt/live?t=x", "/api/shares/aaaaaaaaaaaaaaaa/nope", "/api/shares/x/session"]) {
+    const res = await worker.fetch(new Request("https://usemagpie.ai" + p, { method: "POST" }), { SHARES_DB: {}, SHARES: {}, LIVE: {}, LIVE_KEY: "k" }, ctx);
+    assert.ok(res instanceof Response, p);
+    assert.equal(res.status, 404, p);
+  }
+});
+
+
+// The app checks the signature itself (internal/update/signed.go); the feed
+// only carries the signed list and the signature, and never lists the
+// signature as a file to download.
+
+
+
+test("i18n: every string the home page marks has its Chinese, and no other", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { LANGS } = await import("./i18n.js");
+  const html = await readFile(new URL("./public/index.html", import.meta.url), "utf8");
+  const keys = new Set();
+  for (const [, k] of html.matchAll(/data-i18n="([^"]+)"/g)) keys.add(k);
+  for (const [, pairs] of html.matchAll(/data-i18n-attr="([^"]+)"/g))
+    for (const p of pairs.split(",")) keys.add(p.split(":")[1]);
+  for (const [lang, { dict }] of Object.entries(LANGS)) {
+    assert.deepEqual([...keys].filter((k) => !(k in dict)), [], `${lang} lacks`);
+    assert.deepEqual(Object.keys(dict).filter((k) => !keys.has(k)), [], `${lang} has unused`);
+  }
+});
+
+test("home: / sends a browser that prefers Chinese (Simplified or Traditional), Japanese or German to its page, until a language is picked", async () => {
+  const env = { ASSETS: { fetch: async () => new Response("<html></html>", { headers: { "Content-Type": "text/plain" } }) } };
+  const home = (headers) => worker.fetch(new Request("https://usemagpie.ai/", { headers }), env, ctx);
+  const to = async (headers) => {
+    const res = await home(headers);
+    assert.match(res.headers.get("Vary") || "", /Accept-Language/);
+    return res.status === 302 ? res.headers.get("Location") : null;
+  };
+  assert.equal(await to({}), null);
+  assert.equal(await to({ "Accept-Language": "en-US,en;q=0.9,zh;q=0.8" }), null);
+  assert.equal(await to({ "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8" }), "/zh/");
+  for (const tag of ["zh-TW", "zh-tw,zh;q=0.9", "zh-HK", "zh-MO", "zh-Hant", "zh-Hant-TW,en;q=0.5"]) assert.equal(await to({ "Accept-Language": tag }), "/zh-tw/", tag);
+  for (const tag of ["zh", "zh-SG", "zh-Hans-CN"]) assert.equal(await to({ "Accept-Language": tag }), "/zh/", tag);
+  assert.equal(await to({ Cookie: "lang=zh-tw" }), "/zh-tw/");
+  assert.equal(await to({ "Accept-Language": "zh-TW", Cookie: "lang=zh" }), "/zh/");
+  assert.equal(await to({ "Accept-Language": "zh-CN", Cookie: "lang=zh-tw" }), "/zh-tw/");
+  assert.equal(await to({ "Accept-Language": "fr-FR,zh;q=0.5,en;q=0.4" }), "/zh/");
+  assert.equal(await to({ "Accept-Language": "en;q=0.2,zh;q=0.8" }), "/zh/");
+  assert.equal(await to({ "Accept-Language": "zh-CN", Cookie: "a=b; lang=en" }), null);
+  assert.equal(await to({ Cookie: "lang=zh" }), "/zh/");
+  assert.equal(await to({ "Accept-Language": "ja-JP,ja;q=0.9,en;q=0.8" }), "/ja/");
+  assert.equal(await to({ "Accept-Language": "ja", Cookie: "lang=zh" }), "/zh/");
+  assert.equal(await to({ Cookie: "lang=ja" }), "/ja/");
+  assert.equal(await to({ "Accept-Language": "de-DE,de;q=0.9,en;q=0.8" }), "/de/");
+  assert.equal(await to({ "Accept-Language": "de-AT" }), "/de/");
+  assert.equal(await to({ "Accept-Language": "de", Cookie: "lang=en" }), null);
+  assert.equal(await to({ Cookie: "lang=de" }), "/de/");
+  for (const [from, lang] of [["zh", "zh"], ["de", "de"], ["zh-tw", "zh-tw"], ["zh-TW/", "zh-tw"], ["zh-TW", "zh-tw"]]) {
+    const res = await worker.fetch(new Request("https://usemagpie.ai/" + from), env, ctx);
+    assert.equal(res.status, 301, from);
+    assert.equal(new URL(res.headers.get("Location")).pathname, `/${lang}/`, from);
+  }
+});
+
+test("docs: the bare docs paths open each language's guide", async () => {
+  const env = { ASSETS: { fetch: async () => new Response("asset") } };
+  for (const [from, to] of [["/docs", "/docs/start"], ["/docs/zh/", "/docs/zh/start"], ["/docs/ja", "/docs/ja/start"]]) {
+    const res = await worker.fetch(new Request("https://usemagpie.ai" + from), env, ctx);
+    assert.equal(new URL(res.headers.get("Location"), "https://usemagpie.ai").pathname, to, from);
+  }
+});
+
+test("site: /favicon.ico goes to the icon the pages link", async () => {
+  const env = { ASSETS: { fetch: async () => new Response("asset") } };
+  const res = await worker.fetch(new Request("https://usemagpie.ai/favicon.ico"), env, ctx);
+  assert.equal(res.status, 301);
+  assert.equal(res.headers.get("Location"), "https://usemagpie.ai/favicon.png");
+});
+
+test("docs: the MCP hub's old pages go to the MCP router's, keeping the query", async () => {
+  const env = { ASSETS: { fetch: async () => new Response("asset") } };
+  for (const [from, to] of [["/docs/mcp-hub", "/docs/mcp-router"], ["/docs/mcp-hub.html", "/docs/mcp-router"], ["/docs/zh/mcp-hub/", "/docs/zh/mcp-router"], ["/docs/ja/mcp-hub.html?x=1", "/docs/ja/mcp-router?x=1"]]) {
+    const res = await worker.fetch(new Request("https://usemagpie.ai" + from), env, ctx);
+    assert.equal(res.status, 301, from);
+    const got = new URL(res.headers.get("Location"));
+    assert.equal(got.pathname + got.search, to, from);
+  }
+  const res = await worker.fetch(new Request("https://usemagpie.ai/docs/mcp-router"), env, ctx);
+  assert.equal(await res.text(), "asset");
+});
+
+// #661: the update window showed no notes while GitHub's API limited the
+// worker, and the failure was kept for five minutes.
+const ask = (path, env = {}) => worker.fetch(new Request("https://usemagpie.ai" + path), env, ctx);
+
+
+
+
+
+
+test("download: a platform's link goes to that asset of the latest release", async () => {
+  const res = await ask("/download/linux");
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get("Location"), "https://dl/x");
+  assert.equal(res.headers.get("Cache-Control"), "no-store");
+  assert.equal((await ask("/download/nothing-like-it")).status, 404);
+});
+
+
+
+
+
+test("docs: an English docs page sends a browser that prefers Chinese or Japanese to its own, until a language is picked", async () => {
+  const have = new Set(["/docs/start", "/docs/zh/start", "/docs/ja/start", "/docs/only-en"]);
+  const env = { ASSETS: { fetch: async (r) => new Response(have.has(new URL(r.url).pathname) ? "<html></html>" : "nf", { status: have.has(new URL(r.url).pathname) ? 200 : 404, headers: { "Content-Type": "text/plain" } }) } };
+  const to = async (path, headers) => {
+    const res = await worker.fetch(new Request("https://usemagpie.ai" + path, { headers }), env, ctx);
+    assert.match(res.headers.get("Vary") || "", /Accept-Language/);
+    return res.status === 302 ? res.headers.get("Location") : res.status;
+  };
+  assert.equal(await to("/docs/start", {}), 200);
+  assert.equal(await to("/docs/start", { "Accept-Language": "en-US,en;q=0.9,zh;q=0.8" }), 200);
+  assert.equal(await to("/docs/start", { "Accept-Language": "zh-CN,zh;q=0.9" }), "/docs/zh/start");
+  assert.equal(await to("/docs/start", { "Accept-Language": "zh-TW" }), "/docs/zh/start");
+  assert.equal(await to("/docs/start", { Cookie: "lang=zh-tw" }), "/docs/zh/start");
+  assert.equal(await to("/docs/start?omarchy=1", { "Accept-Language": "ja-JP" }), "/docs/ja/start?omarchy=1");
+  assert.equal(await to("/docs/start", { "Accept-Language": "zh-CN", Cookie: "lang=en" }), 200);
+  assert.equal(await to("/docs/start", { Cookie: "lang=ja" }), "/docs/ja/start");
+  // German has no docs: English
+  assert.equal(await to("/docs/start", { "Accept-Language": "de-DE" }), 200);
+  // a page not written in Chinese yet
+  assert.equal(await to("/docs/only-en", { "Accept-Language": "zh-CN" }), 200);
+  // a language's own page is never moved
+  const res = await worker.fetch(new Request("https://usemagpie.ai/docs/zh/start", { headers: { Cookie: "lang=en" } }), env, ctx);
+  assert.equal(res.status, 200);
+});
+
+// /api/partners is partners.js, cached ten minutes; every entry keeps the
+// rules the app checks (internal/provider/partners.go), so none is dropped
+// there unseen.
+
+// The website and key links the app gets go through /go, which counts the
+// click and sends the browser on; one whose term ended leaves the list but
+// its links, kept in the providers added from it, still go.
+const LIST = [
+  { id: "acme", name: "Acme", chat: "https://api.acme.example/v1", website: "https://acme.example/", keysUrl: "https://acme.example/keys", iconUrl: "https://acme.example/i.png",
+    regions: [{ id: "cn", name: "China", chat: "https://cn.acme.example/v1", keysUrl: "https://cn.acme.example/keys" }, { id: "us east", name: "US", chat: "https://us.acme.example/v1" }] },
+  { id: "plain", name: "Plain", chat: "https://api.plain.example/v1" },
+  { id: "gone", name: "Gone", chat: "https://api.gone.example/v1", keysUrl: "https://gone.example/keys", until: "2026-01-01T00:00:00Z" },
+];
+const NOW = Date.parse("2026-10-10T00:00:00Z");
+
+
+// a plugin's partner is served as the rest: its website a /go link that
+// counts the click, its package as it is
+
+
+
+
+// /api/icon fetches a picture for the app so its host sees Cloudflare, not
+// the user: nothing of the asker's request goes on, and only a picture
+// comes back.
+test("icon proxy passes on a picture and nothing of the asker", async () => {
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+  const was = globalThis.fetch;
+  const asked = [];
+  globalThis.fetch = async (u, init = {}) => {
+    asked.push({ u: String(u), init });
+    if (String(u) === "https://author.example/logo.png") return new Response(PNG);
+    if (String(u) === "https://author.example/page") return new Response("<html><script>x</script></html>");
+    if (String(u) === "https://author.example/big.png") return new Response(new Uint8Array(2 << 20).fill(0x89));
+    if (String(u) === "https://author.example/gone.png") return new Response("no", { status: 404 });
+    throw new Error("a test reached " + u); // never the real network
+  };
+  try {
+    const req = new Request("https://usemagpie.ai/api/icon?url=" + encodeURIComponent("https://author.example/logo.png"), {
+      headers: { Cookie: "lang=zh", "User-Agent": "magpie/0.1.1168", "X-Forwarded-For": "203.0.113.9", "CF-Connecting-IP": "203.0.113.9" },
+    });
+    const res = await worker.fetch(req, {}, { waitUntil() {} });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("Content-Type"), "image/png");
+    assert.deepEqual(new Uint8Array(await res.arrayBuffer()), PNG);
+    const sent = asked.find((a) => a.u === "https://author.example/logo.png");
+    const h = new Headers(sent.init.headers);
+    assert.deepEqual([...h.keys()].sort(), ["accept", "user-agent"]);
+    assert.doesNotMatch(h.get("user-agent"), /0\.1\.1168/);
+
+    const ask = async (u) => (await worker.fetch(new Request("https://usemagpie.ai/api/icon?url=" + encodeURIComponent(u)), {}, { waitUntil() {} })).status;
+    assert.equal(await ask("https://author.example/page"), 415);
+    assert.equal(await ask("https://author.example/big.png"), 413);
+    assert.equal(await ask("https://author.example/gone.png"), 502);
+    assert.equal(await ask("http://author.example/logo.png"), 400);
+    assert.equal(await ask("https://u:p@author.example/logo.png"), 400);
+    assert.equal(await ask("https://author.example:8443/logo.png"), 400);
+    assert.equal(await ask("not a url"), 400);
+    assert.equal(await ask("https://usemagpie.ai/api/icon?url=x"), 400);
+    assert.equal(await ask("https://www.usemagpie.ai/logo.png"), 400);
+    assert.ok(asked.every((a) => !new URL(a.u).hostname.endsWith("usemagpie.ai")), "the worker asked itself");
+  } finally {
+    globalThis.fetch = was;
+  }
+});
+
+
+
+// The home page's own script, run with a stand-in page;
+// site/sponsors.browser.mjs runs it in real browsers.
+
+// HTMLRewriter is Cloudflare's; this stands in for the two uses here: a
+// selector's inner content set, and the body appended to
+class FakeRewriter {
+  constructor() { this.h = []; }
+  on(sel, h) { this.h.push([sel, h]); return this; }
+  transform(res) {
+    const hs = this.h;
+    return new Response(new ReadableStream({
+      async start(c) {
+        let t = await res.text();
+        for (const [sel, h] of hs) {
+          let inner, tail = "";
+          const tag = (t.match(new RegExp(`<${sel}\\b[^>]*>`)) || [""])[0];
+          h.element({ setInnerContent: (x) => (inner = x), append: (x) => (tail += x), hasAttribute: (n) => new RegExp(`\\s${n}[\\s=>]`).test(tag) });
+          if (sel === "#wall" && inner !== undefined) t = t.replace(/(<div id="wall">)[\s\S]*?(<\/div>)/, (_, a, b) => a + inner + b);
+          if (sel === "body") t = t.replace("</body>", tail + "</body>");
+        }
+        c.enqueue(new TextEncoder().encode(t));
+        c.close();
+      },
+    }), res);
+  }
+}
+
+test("contributors: each language's page gets its own table, and keeps its line without one", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { renderWall } = await import("./credits.mjs");
+  const data = { people: [{ name: "packinggoodsllc_07668", via: ["Discord"], releases: [{ v: "0.1.2581", what: ["a contributors page"] }] }] };
+  const page = (p) => new URL(`./public${p}.html`, import.meta.url);
+  let fragments = true;
+  const asked = [];
+  const env = {
+    ASSETS: {
+      fetch: async (r) => {
+        const p = new URL(r.url).pathname.replace(/\.html$/, "");
+        asked.push(p);
+        const m = p.match(/^\/contributors\/(en|zh|ja)$/);
+        if (m) return fragments ? new Response(renderWall(data, m[1]), { headers: { "Content-Type": "text/html" } }) : new Response("nf", { status: 404 });
+        // nothing else of the wall: a checkout the site was deployed from
+        // has the built one on disk
+        if (p.startsWith("/contributors/")) return new Response("nf", { status: 404 });
+        try { return new Response(readFileSync(page(p), "utf8"), { headers: { "Content-Type": "text/html; charset=utf-8" } }); } catch { return new Response("nf", { status: 404 }); }
+      },
+    },
+  };
+  const was = globalThis.HTMLRewriter;
+  globalThis.HTMLRewriter = FakeRewriter;
+  try {
+    const get = async (path) => (await worker.fetch(new Request(`https://usemagpie.ai${path}`, { headers: { Cookie: "lang=en" } }), env, ctx)).text();
+    for (const [path, lang, head] of [["/docs/contributors", "en", "What came of it"], ["/docs/zh/contributors", "zh", "带来的改动"], ["/docs/ja/contributors.html", "ja", "そこから生まれた"]]) {
+      const html = await get(path);
+      assert.match(html, /<div id="wall"><div class="cw-find" hidden [^>]*><input id="cw-q" [^>]*><span class="cw-n" aria-live="polite"><\/span><\/div><div class="table-wrap cw-wrap" data-no-record><div class="cw-part" style="--h:\d+px"><table class="cw"><colgroup><col class="cw-c1"><col><\/colgroup><thead>/, path);
+      // the table and the replay stay out of session recordings
+      assert.ok(html.includes('<div id="replay" class="replay" data-no-record hidden>'), path);
+      assert.ok(html.includes('blockSelector:"[data-no-record]"'), path);
+      // the finder's script, and the row a link lands on
+      assert.ok(html.includes('<script src="/wall.js"></script>'), `${path} loads the finder`);
+      assert.ok(html.includes('<tr id="packinggoodsllc_07668">'), path);
+      assert.ok(html.includes(head), `${path} has the ${lang} table`);
+      assert.ok(html.includes("packinggoodsllc_07668") && html.includes("v0.1.2581"), path);
+      assert.match(html, /posthog\.init\(/, `${path} keeps the analytics`);
+      assert.doesNotMatch(html, /cloudflareinsights/, `${path} leaves Cloudflare's beacon to Cloudflare`);
+    }
+    fragments = false;
+    const bare = await get("/docs/zh/contributors");
+    assert.ok(!bare.includes('<table class="cw">'));
+    assert.match(bare, /<div id="wall"><p>名单在每次部署网站时/);
+    // no other page asks for a table
+    asked.length = 0;
+    await get("/docs/start");
+    assert.deepEqual(asked, ["/docs/start"]);
+  } finally {
+    globalThis.HTMLRewriter = was;
+  }
+});
+
+test("contributors: prefers the lean head fragment by default, and serves the full static table on ?all=1", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { renderWall, renderWallHead } = await import("./credits.mjs");
+  const data = { people: Array.from({ length: 35 }, (_, i) => ({ name: `user${i}`, via: ["GitHub"], github: `user${i}`, releases: [{ v: "0.1.1", what: ["fix"] }] })) };
+  const page = (p) => new URL(`./public${p}.html`, import.meta.url);
+  const env = {
+    ASSETS: {
+      fetch: async (r) => {
+        const p = new URL(r.url).pathname.replace(/\.html$/, "");
+        const hm = p.match(/^\/contributors\/(en|zh|ja)-head$/);
+        if (hm) return new Response(renderWallHead(data, hm[1]), { headers: { "Content-Type": "text/html" } });
+        const fm = p.match(/^\/contributors\/(en|zh|ja)$/);
+        if (fm) return new Response(renderWall(data, fm[1]), { headers: { "Content-Type": "text/html" } });
+        try { return new Response(readFileSync(page(p), "utf8"), { headers: { "Content-Type": "text/html; charset=utf-8" } }); } catch { return new Response("nf", { status: 404 }); }
+      },
+    },
+  };
+  const was = globalThis.HTMLRewriter;
+  globalThis.HTMLRewriter = FakeRewriter;
+  try {
+    const get = async (path) => (await worker.fetch(new Request(`https://usemagpie.ai${path}`, { headers: { Cookie: "lang=en" } }), env, ctx)).text();
+    const lean = await get("/docs/zh/contributors");
+    assert.ok(lean.includes('data-wall="/contributors/wall.json"'));
+    assert.ok(lean.includes('rel="preload" href="/contributors/wall.json"'));
+    assert.ok(lean.includes('rel="preload" href="/contributors/replay.json"'));
+    assert.equal((lean.match(/<tr id="/g) || []).length, 30);
+    const full = await get("/docs/zh/contributors?all=1");
+    assert.ok(!full.includes('data-wall="/contributors/wall.json"'));
+    assert.equal((full.match(/<tr id="/g) || []).length, 35);
+  } finally {
+    globalThis.HTMLRewriter = was;
+  }
+});
+
+test("contributors: the pages say how to be left off, and every docs footer links them", async () => {
+  const { readFileSync, readdirSync } = await import("node:fs");
+  const dir = (d) => new URL(`./public/docs/${d}`, import.meta.url);
+  for (const [pre, file] of [["/docs/", "contributors.html"], ["/docs/zh/", "zh/contributors.html"], ["/docs/ja/", "ja/contributors.html"]]) {
+    const html = readFileSync(dir(file), "utf8");
+    assert.match(html, /<div id="wall">/, file);
+    assert.ok(html.includes("site/contributors-exclude.txt"), file);
+    for (const l of ["en", "zh", "ja"]) assert.ok(html.includes(`hreflang="${l}" href="https://usemagpie.ai/docs/${l === "en" ? "" : l + "/"}contributors"`), `${file} ${l}`);
+    assert.ok(!/privacy" hreflang=|og:url" content="[^"]*privacy/.test(html), `${file} still points at the page it was made from`);
+  }
+  for (const sub of ["", "zh/", "ja/"]) {
+    const pre = `/docs/${sub}`;
+    for (const f of readdirSync(dir(sub)).filter((f) => f.endsWith(".html"))) {
+      const foot = readFileSync(dir(sub + f), "utf8").split("<footer")[1];
+      assert.ok(foot.includes(`<a href="${pre}contributors">`), `${sub}${f}'s footer`);
+    }
+  }
+  assert.ok(readFileSync(new URL("./public/index.html", import.meta.url), "utf8").includes('<a href="/docs/contributors" data-i18n="foot.contrib">'));
+});
+
+test("seo: the sitemap lists the home pages and every docs page, each its own canonical", async () => {
+  const { readFile, readdir } = await import("node:fs/promises");
+  const { LANGS } = await import("./i18n.js");
+  const pub = new URL("./public/", import.meta.url);
+  const xml = await readFile(new URL("sitemap.xml", pub), "utf8");
+  const listed = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+  const want = ["https://usemagpie.ai/", ...Object.keys(LANGS).map((l) => `https://usemagpie.ai/${l}/`)];
+  for (const dir of ["docs/", "docs/zh/", "docs/ja/"])
+    for (const f of (await readdir(new URL(dir, pub))).filter((f) => f.endsWith(".html")).sort())
+      want.push(`https://usemagpie.ai/${dir}${f.slice(0, -5)}`);
+  assert.deepEqual([...listed].sort(), [...want].sort());
+  const home = await readFile(new URL("index.html", pub), "utf8");
+  assert.match(home, /<link rel="canonical" data-i18n-attr="href:meta.url" href="https:\/\/usemagpie.ai\/">/);
+  for (const [l, { dict }] of Object.entries(LANGS)) assert.equal(dict["meta.url"], `https://usemagpie.ai/${l}/`);
+  for (const u of listed.filter((u) => u.includes("/docs/"))) {
+    const html = await readFile(new URL(u.slice("https://usemagpie.ai/".length) + ".html", pub), "utf8");
+    const canon = [...html.matchAll(/<link rel="canonical" href="([^"]+)">/g)].map((m) => m[1]);
+    assert.deepEqual(canon, [u], `${u} canonical`);
+    assert.ok(html.includes(`<link rel="alternate" hreflang="x-default" href="https://usemagpie.ai/docs/${u.split("/").pop()}">`), `${u} x-default`);
+    assert.ok(!/name="robots" content="[^"]*noindex/.test(html), `${u} is noindex`);
+    // every alternate is a page that exists, so none is listed as a 404
+    for (const [, alt] of html.matchAll(/<link rel="alternate" hreflang="[a-z-]+" href="([^"]+)">/g))
+      assert.ok(listed.includes(alt), `${u}: ${alt}`);
+  }
+});
+
+test("seo: sitemap.xml is current, and each docs page's lastmod moves only when the page changes", async () => {
+  const { readFile, writeFile, mkdtemp, cp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { build } = await import("./sitemap.mjs");
+  const pub = new URL("./public/", import.meta.url);
+  const xml = await readFile(new URL("sitemap.xml", pub), "utf8");
+  // a stale sitemap builds with today's date on what changed, so it differs
+  assert.equal(xml, (await build("1999-01-01")).xml, "public/sitemap.xml is stale: run `node llms-full.mjs` in site/");
+  assert.equal(await readFile(new URL("./sitemap-dates.tsv", import.meta.url), "utf8"), (await build("1999-01-01")).dates);
+  for (const m of xml.matchAll(/<loc>(https:\/\/usemagpie\.ai\/docs\/[^<]+)<\/loc>(<lastmod>[^<]*<\/lastmod>)?/g))
+    assert.match(m[2] ?? "", /^<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>$/, `${m[1]} has no lastmod`);
+
+  // in a copy of site/: an edited page, and only it, takes the new day
+  const tmp = await mkdtemp(join(tmpdir(), "sitemap-"));
+  try {
+    for (const f of ["sitemap.mjs", "sitemap-dates.tsv"]) await cp(new URL(f, import.meta.url), join(tmp, f));
+    await cp(new URL("./public/docs", import.meta.url), join(tmp, "public/docs"), { recursive: true });
+    await cp(new URL("./public/index.html", import.meta.url), join(tmp, "public/index.html"));
+    const copy = await import(pathToFileURL(join(tmp, "sitemap.mjs")).href);
+    await writeFile(join(tmp, "public/docs/start.html"), (await readFile(join(tmp, "public/docs/start.html"), "utf8")) + "\n");
+    const { xml: after } = await copy.build("2099-12-31");
+    const moved = [...after.matchAll(/<loc>([^<]+)<\/loc><lastmod>2099-12-31</g)].map((m) => m[1]);
+    assert.deepEqual(moved, ["https://usemagpie.ai/docs/start"]);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("seo: indexnow.mjs sends the pages changed since a day, under the key the site serves", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { key, urls, body } = await import("./indexnow.mjs");
+  const k = await key();
+  assert.equal((await readFile(new URL(`./public/${k}.txt`, import.meta.url), "utf8")).trim(), k);
+  const xml = "<url><loc>https://usemagpie.ai/</loc></url>\n<url><loc>https://usemagpie.ai/docs/a</loc><lastmod>2026-12-01</lastmod></url>\n<url><loc>https://usemagpie.ai/docs/b</loc><lastmod>2026-12-12</lastmod></url>";
+  assert.deepEqual(urls(xml, "2026-12-12"), ["https://usemagpie.ai/docs/b"]);
+  assert.deepEqual(urls(xml, "2026-12-01"), ["https://usemagpie.ai/docs/a", "https://usemagpie.ai/docs/b"]);
+  assert.equal(urls(xml, "all").length, 3);
+  assert.deepEqual(body(k, ["u"]), { host: "usemagpie.ai", key: k, keyLocation: `https://usemagpie.ai/${k}.txt`, urlList: ["u"] });
+});
+
+test("seo: robots.txt names the sitemap and keeps crawlers off the counted links", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const txt = await readFile(new URL("./public/robots.txt", import.meta.url), "utf8");
+  assert.match(txt, /^Sitemap: https:\/\/usemagpie.ai\/sitemap.xml$/m);
+  for (const p of ["/api/", "/go/", "/r/", "/download"]) assert.match(txt, new RegExp(`^Disallow: ${p}$`, "m"));
+});
+
+test("seo: llms.txt lists every English docs page and links only to listed pages", async () => {
+  const { readFile, readdir } = await import("node:fs/promises");
+  const pub = new URL("./public/", import.meta.url);
+  const txt = await readFile(new URL("llms.txt", pub), "utf8");
+  const xml = await readFile(new URL("sitemap.xml", pub), "utf8");
+  const listed = new Set([...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]));
+  assert.match(txt, /^# magpie\n\n> /);
+  const links = [...txt.matchAll(/\]\((https:\/\/usemagpie\.ai\/[^)]*)\)/g)].map((m) => m[1]);
+  for (const u of links) assert.ok(listed.has(u), `llms.txt links ${u}, which the sitemap doesn't list`);
+  const docs = (await readdir(new URL("docs/", pub))).filter((f) => f.endsWith(".html") && f !== "contributors.html");
+  for (const f of docs) assert.ok(links.includes(`https://usemagpie.ai/docs/${f.slice(0, -5)}`), `llms.txt misses docs/${f}`);
+});
+
+test("seo: llms-full.txt is current and holds every English docs page", async () => {
+  const { readFile, readdir } = await import("node:fs/promises");
+  const { build } = await import("./llms-full.mjs");
+  const pub = new URL("./public/", import.meta.url);
+  const txt = await readFile(new URL("llms-full.txt", pub), "utf8");
+  assert.equal(txt, await build(), "public/llms-full.txt is stale: run `node llms-full.mjs` in site/");
+  const docs = (await readdir(new URL("docs/", pub))).filter((f) => f.endsWith(".html") && f !== "contributors.html");
+  for (const f of docs) assert.ok(txt.includes(`Source: https://usemagpie.ai/docs/${f.slice(0, -5)}\n`), `llms-full.txt misses docs/${f}`);
+  assert.doesNotMatch(txt.replace(/^```\n[\s\S]*?\n```$/gm, ""), /<\/?(p|div|span|li|td|code|a)\b/, "llms-full.txt has HTML left outside its code blocks");
+});
+
+test("seo: the home page's structured data parses and its title is in every language", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { LANGS } = await import("./i18n.js");
+  const html = await readFile(new URL("./public/index.html", import.meta.url), "utf8");
+  const ld = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+  const app = JSON.parse(ld[1])["@graph"].find((n) => n["@type"] === "SoftwareApplication");
+  assert.equal(app.offers.price, "0");
+  assert.match(html, /<title data-i18n="meta.title">[^<]{20,70}<\/title>/);
+  for (const [l, { dict }] of Object.entries(LANGS)) assert.ok(dict["meta.title"].startsWith("magpie"), l);
+});
+
+// 2026-11-08: github.com answered 504 for every release file for hours,
+// while GitHub's API served the same ones. The feed then reads the
+// checksums through the API and sends each file by the site's /dl, which
+// an app too old to know the api field follows; it is kept a minute, so
+// github.com's own address comes back as soon as it answers.
+
+test("dl: a redirect GitHub's API gives anywhere but its asset host is not passed on", async () => {
+  store.clear();
+  const was = globalThis.fetch;
+  globalThis.fetch = async (u, init = {}) =>
+    /\/releases\/assets\/\d+$/.test(String(u)) ? new Response(null, { status: 302, headers: { Location: "https://evil.example/x" } }) : was(u, init);
+  try {
+    const res = await ask("/dl/v0.1.3/magpie-linux-amd64");
+    assert.equal(res.status, 502);
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+  } finally {
+    globalThis.fetch = was;
+  }
+});
+
+// R2 holding a file under the hash the release gives, as the cron leaves it
+const holding = async (b, tag, name, body, hash = sha(body)) =>
+  b.put(`${tag}/${name}`, body, { httpMetadata: { contentType: "application/octet-stream" }, customMetadata: { sha256: hash } });
+
+
+
+test("r2: the five-minute cron copies the newest release's files from github.com, by GitHub's API when that fails", async () => {
+  const body = "the linux build";
+  const was = globalThis.fetch;
+  const asked = [];
+  globalThis.fetch = async (u, init = {}) => {
+    u = String(u);
+    if (u.endsWith("/SHA256SUMS") || u === "https://release-assets.githubusercontent.com/a/2?sig=1") return new Response(`${sha(body)}  magpie-linux-amd64\n`);
+    if (u === "https://github.com/yetone/magpie-releases/releases/download/v0.1.3/magpie-linux-amd64") {
+      asked.push("github.com");
+      return downloadsDown ? new Response("", { status: 504 }) : new Response(body);
+    }
+    if (u === "https://release-assets.githubusercontent.com/a/1?sig=1") {
+      asked.push("api");
+      return new Response(body);
+    }
+    return was(u, init);
+  };
+  try {
+    for (const down of [false, true]) {
+      store.clear();
+      downloadsDown = down;
+      asked.length = 0;
+      const env = { RELEASES: bucket() };
+      const pending = [];
+      await worker.scheduled({ cron: "*/5 * * * *" }, env, { waitUntil: (p) => void pending.push(p) });
+      await Promise.all(pending);
+      assert.deepEqual(asked, down ? ["github.com", "api"] : ["github.com"]);
+      const o = env.RELEASES.objs.get("v0.1.3/magpie-linux-amd64");
+      assert.ok(o, "copied");
+      assert.equal(new TextDecoder().decode(o.bytes), body);
+      assert.equal(o.customMetadata.sha256, sha(body));
+      // the quarter-hour cron is the ledger's, and copies nothing
+      const other = { RELEASES: bucket(), LEDGER: { get: async () => null, put: async () => {} } };
+      const p2 = [];
+      await worker.scheduled({ cron: "*/15 * * * *" }, other, { waitUntil: (p) => void p2.push(p.catch(() => {})) });
+      await Promise.all(p2);
+      assert.equal(other.RELEASES.objs.size, 0);
+    }
+  } finally {
+    globalThis.fetch = was;
+    downloadsDown = false;
+    store.clear();
+  }
+});
+
+test("plugins/tagged: the dist branch's list passed on, jsDelivr and the last copy when it fails", async () => {
+  const was = globalThis.fetch;
+  const list = { version: 1, plugins: [{ repo: "a/b", spec: "github:a/b", stars: 3 }] };
+  let rawDown = false, cdnDown = false;
+  globalThis.fetch = async (u) => {
+    u = String(u);
+    if (u.startsWith("https://raw.githubusercontent.com/magpie-community/plugins/dist/")) return rawDown ? new Response("x", { status: 503 }) : Response.json(list);
+    if (u.startsWith("https://cdn.jsdelivr.net/gh/magpie-community/plugins@dist/")) return cdnDown ? new Response("x", { status: 503 }) : Response.json(list);
+    throw new Error("a test reached " + u);
+  };
+  try {
+    store.delete("https://usemagpie.ai/__v2/tagged");
+    const ask = () => worker.fetch(new Request("https://usemagpie.ai/api/plugins/tagged"), {}, ctx);
+    let res = await ask();
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).plugins, list.plugins);
+    store.delete("https://usemagpie.ai/__v2/tagged");
+    rawDown = true;
+    assert.equal((await (await ask()).json()).plugins[0].repo, "a/b", "jsDelivr stands in");
+    store.delete("https://usemagpie.ai/__v2/tagged");
+    cdnDown = true;
+    assert.equal((await (await ask()).json()).plugins[0].repo, "a/b", "the last whole copy stands in");
+    store.delete("https://usemagpie.ai/__v2/tagged-good");
+    assert.equal((await ask()).status, 503);
+  } finally {
+    globalThis.fetch = was;
+  }
+});
+
+test("plugins/readme: a plugin's kept README passed on, from jsDelivr when raw fails, 404 when none", async () => {
+  const was = globalThis.fetch;
+  const asked = [];
+  let rawDown = false;
+  globalThis.fetch = async (u) => {
+    u = String(u);
+    asked.push(u);
+    const raw = "https://raw.githubusercontent.com/magpie-community/plugins/dist/readmes/";
+    const cdn = "https://cdn.jsdelivr.net/gh/magpie-community/plugins@dist/readmes/";
+    for (const [base, down] of [[raw, rawDown], [cdn, false]]) {
+      if (!u.startsWith(base)) continue;
+      if (down) return new Response("x", { status: 503 });
+      if (u.endsWith("/rsshub-plugin.md")) return new Response("# kept");
+      if (u.endsWith("/%40sc/scoped.md")) return new Response("# scoped");
+      if (u.endsWith("/github/o/r.md")) return new Response("# repo");
+      return new Response("nope", { status: 404 });
+    }
+    throw new Error("a test reached " + u);
+  };
+  try {
+    const ask = (n) => worker.fetch(new Request("https://usemagpie.ai/api/plugins/readme?name=" + encodeURIComponent(n)), {}, ctx);
+    for (const [n, want] of [["rsshub-plugin", "# kept"], ["@sc/scoped", "# scoped"], ["github:o/r", "# repo"]]) {
+      store.delete("https://usemagpie.ai/__v2/readme/" + (n.startsWith("github:") ? "github/" + n.slice(7) : n));
+      const res = await ask(n);
+      assert.equal(res.status, 200, n);
+      assert.equal(await res.text(), want);
+    }
+    const before = asked.length;
+    assert.equal(await (await ask("rsshub-plugin")).text(), "# kept");
+    assert.equal(asked.length, before, "the edge keeps it");
+    store.delete("https://usemagpie.ai/__v2/readme/rsshub-plugin");
+    rawDown = true;
+    assert.equal(await (await ask("rsshub-plugin")).text(), "# kept", "jsDelivr stands in");
+    assert.equal((await ask("missing-one")).status, 404);
+    for (const bad of ["../x", "github:../../x", "", "A B"]) assert.equal((await ask(bad)).status, 400, bad);
+  } finally {
+    globalThis.fetch = was;
+  }
+});
+
+test("contributor card: the link preview shows the card itself, drawn once and kept", async () => {
+  const card = { id: "ada", name: "Ada", no: 7, n: 1, role: "gateway", lines: [{ v: "0.1.2", t: "gateway: x" }] };
+  let look = '"look1"';
+  const asked = [];
+  const env = { CARDS: bucket(), ASSETS: { fetch: async (r) => {
+    const p = new URL(r.url).pathname;
+    asked.push(p);
+    if (p === "/contributors/c/ada.json") return Response.json(card);
+    if (p === "/card.js") return new Response("js", { headers: { ETag: look } });
+    return new Response("nf", { status: 404 });
+  } } };
+  const shots = [];
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 1, 2, 3]);
+  const shoot = async (_, at) => { shots.push(at); return { bytes: jpeg, look }; };
+  const waits = [];
+  const ctx = { waitUntil: (p) => { waits.push(p); } };
+  const v = async (path) => (await (await cardPage(new Request("https://usemagpie.ai" + path), env, ctx, shoot)).text()).match(/og\.jpg\?lang=\w+&amp;v=([0-9a-f]{12})"/)[1];
+
+  // The browser can reach an instance from the other side of a deploy.
+  const mixed = await ogImage(new Request("https://usemagpie.ai/c/ada/og.jpg?lang=zh"), env, ctx,
+    async () => ({ bytes: jpeg, look: '"other-worker"' }));
+  assert.equal(mixed.status, 302, "a mismatched drawing is not served");
+  assert.equal(env.CARDS.objs.size, 0, "a mismatched drawing is not cached");
+  // nor one whose card.js the browser couldn't tell
+  const untold = await ogImage(new Request("https://usemagpie.ai/c/ada/og.jpg?lang=zh"), env, ctx,
+    async () => ({ bytes: jpeg, look: "" }));
+  assert.equal(untold.status, 302);
+  assert.equal(env.CARDS.objs.size, 0);
+  // the browser's card.js came compressed through the edge, its ETag
+  // weak: the same bytes, kept
+  const weak = await ogImage(new Request("https://usemagpie.ai/c/ada/og.jpg?lang=en"), env, ctx,
+    async () => ({ bytes: jpeg, look: "W/" + look }));
+  assert.equal(weak.status, 200, "a weak ETag of the same card.js is the same look");
+  assert.equal(env.CARDS.objs.size, 1);
+  env.CARDS.objs.clear();
+
+  // a view of the page draws its picture in the background, once
+  const v1 = await v("/c/ada?lang=zh");
+  await Promise.all(waits);
+  assert.deepEqual(shots, ["https://usemagpie.ai/c/ada?og=1&lang=zh"]);
+  assert.equal(env.CARDS.objs.size, 1);
+  // the preview's fetch gets it from R2, not drawn again
+  let res = await ogImage(new Request(`https://usemagpie.ai/c/ada/og.jpg?lang=zh&v=${v1}`), env, ctx, shoot);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("Content-Type"), "image/jpeg");
+  assert.match(res.headers.get("Cache-Control"), /max-age=86400/);
+  assert.deepEqual(new Uint8Array(await res.arrayBuffer()), jpeg);
+  assert.equal(shots.length, 1);
+  // another language is another picture, drawn when first asked for, and
+  // the request that draws it keeps the drawing going till it is done: a
+  // drawing settled after its request ended would never leave the isolate
+  waits.length = 0;
+  res = await ogImage(new Request("https://usemagpie.ai/c/ADA/og.jpg?lang=ja"), env, ctx, shoot);
+  assert.equal(res.status, 200);
+  assert.equal(waits.length, 1, "the drawing is handed to waitUntil");
+  assert.deepEqual(shots.slice(1), ["https://usemagpie.ai/c/ada?og=1&lang=ja"]);
+  // the same again, asked twice at once, is drawn once
+  await Promise.all([1, 2].map(() => ogImage(new Request("https://usemagpie.ai/c/ada/og.jpg?lang=en"), env, ctx, shoot)));
+  assert.equal(shots.length, 3);
+  // a new card.js is a new picture, with a new address
+  look = '"look2"';
+  assert.notEqual(await v("/c/ada?lang=zh"), v1);
+  // the drawing's own load of the page, and a HEAD, draw nothing
+  waits.length = 0;
+  await cardPage(new Request("https://usemagpie.ai/c/ada?og=1&lang=zh"), env, ctx, shoot);
+  await cardPage(new Request("https://usemagpie.ai/c/ada", { method: "HEAD" }), env, ctx, shoot);
+  assert.equal(waits.length, 0);
+  // no such card: 404, nothing drawn
+  const before = shots.length;
+  res = await ogImage(new Request("https://usemagpie.ai/c/nobody/og.jpg"), env, ctx, shoot);
+  assert.equal(res.status, 404);
+  assert.equal(shots.length, before);
+  // when it can't be drawn, the site's own picture, and nothing kept
+  const n = env.CARDS.objs.size;
+  res = await ogImage(new Request("https://usemagpie.ai/c/ada/og.jpg?lang=ja"), env, ctx, async () => { throw new Error("no browser"); });
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get("Location"), "https://usemagpie.ai/img/og.png");
+  assert.equal(res.headers.get("Cache-Control"), "no-store");
+  assert.equal(env.CARDS.objs.size, n);
+  env.CARDS.fail = true;
+  res = await ogImage(new Request("https://usemagpie.ai/c/ada/og.jpg?lang=en"), env, ctx, shoot);
+  assert.equal(res.status, 302);
+  // the worker routes it; a deploy with no bucket or browser bound gives the site's picture
+  res = await worker.fetch(new Request("https://usemagpie.ai/c/ada/og.jpg"), { ASSETS: env.ASSETS }, ctx);
+  assert.equal(res.status, 302);
+});
+
+test("contributor card: its title is a joke that names what they built", async () => {
+  const c = (role, n, extra = {}) => ({ id: "ada", role, lines: Array.from({ length: n }, () => ({ t: "x" })), ...extra });
+  for (const [role, set] of Object.entries(NAMES)) {
+    for (const lang of ["en", "zh", "ja"]) assert.equal(set[lang].length, 3, `${role} ${lang}`);
+    // one person gets the same joke in every language
+    const at = set.en.indexOf(titleOf(c(role, 1), "en"));
+    assert.ok(at >= 0, role);
+    assert.equal(titleOf(c(role, 1), "zh"), set.zh[at]);
+    assert.equal(titleOf(c(role, 1), "ja"), set.ja[at]);
+  }
+  // ids spread over all three
+  assert.equal(new Set("abcdefghijklmnop".split("").map((id) => titleOf({ ...c("gateway", 1), id }, "en"))).size, 3);
+  assert.match(titleOf(c("gateway", 10), "en"), /^Chief Gateway /);
+  assert.match(titleOf(c("gateway", 50), "zh"), /^传奇网关/);
+  assert.match(titleOf(c("polymath", 12), "zh"), /^首席 ?(magpie |全栈)/);
+  assert.match(titleOf(c("agents", 1, { focus: "Codex" }), "zh"), /^Codex /);
+  assert.match(titleOf(c("providers", 1, { focus: "Kimi" }), "en"), /^Kimi /);
+  // the page shows it, and what to post says it
+  const card = { id: "ada", name: "Ada", no: 7, n: 1, role: "agents", focus: "Codex", lines: [{ v: "0.1.2", t: "codex: x" }] };
+  const env = { ASSETS: { fetch: async (r) => (new URL(r.url).pathname === "/contributors/c/ada.json" ? Response.json(card) : new Response("nf", { status: 404 })) } };
+  const html = await (await worker.fetch(new Request("https://usemagpie.ai/c/ada?lang=zh"), env, ctx)).text();
+  const t = titleOf({ ...card }, "zh");
+  assert.ok(html.includes(`<strong>${t}</strong>`));
+  assert.ok(html.includes(encodeURIComponent(`我是 magpie 的第 0007 号贡献者：${t}。`)));
+  assert.ok(html.includes(`"role":"${t}"`));
+  // a role or product the file shouldn't have is dropped
+  for (const bad of [{ role: "__proto__" }, { role: "constructor" }, { role: "agents", focus: "<b>x</b>" }]) {
+    Object.assign(card, bad);
+    const page = await (await worker.fetch(new Request("https://usemagpie.ai/c/ada"), env, ctx)).text();
+    assert.ok(!page.includes("<b>x"), JSON.stringify(bad));
+    assert.match(page, /<strong>[^<]+<\/strong>/, JSON.stringify(bad));
+  }
+});
+
+test("the deck: /cards serves its frame in the reader's language, with leave to fetch its cards", async () => {
+  const env = { ASSETS: { fetch: async () => new Response("nf", { status: 404 }) } };
+  for (const [path, lang, word] of [["/cards?lang=zh", "zh-CN", "翻阅"], ["/cards/?lang=ja", "ja", "めくる"], ["/cards", "en", "Leaf"]]) {
+    const res = await worker.fetch(new Request("https://usemagpie.ai" + path), env, ctx);
+    assert.equal(res.status, 200, path);
+    const html = await res.text();
+    assert.ok(html.includes(`<html lang="${lang}"`), path);
+    assert.ok(html.includes(`>${word}</button>`), path);
+    // the cards come from deck.json, so the page may fetch its own origin
+    assert.match(res.headers.get("content-security-policy"), /connect-src 'self'/);
+    assert.match(html, /<script src="\/card\.js" defer><\/script>\s*<script type="module" src="\/deck\.js"><\/script>/);
+    // with no script or no WebGL, the way to the contributors page
+    assert.match(html, /class="dk-none"><a href="\/docs\/(zh\/|ja\/)?contributors"/);
+    const data = JSON.parse(html.match(/id="dk-data">([^<]*)</)[1]);
+    assert.ok(data.since);
+    assert.ok(data.builds[1].includes("{n}"));
+  }
+  const head = await worker.fetch(new Request("https://usemagpie.ai/cards", { method: "HEAD" }), env, ctx);
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
+  // a card's own page keeps its CSP: it fetches nothing
+  const card = { id: "ada", name: "Ada", no: 7, n: 1, lines: [{ v: "0.1.2", t: "x" }] };
+  const env2 = { ASSETS: { fetch: async (r) => (new URL(r.url).pathname === "/contributors/c/ada.json" ? Response.json(card) : new Response("nf", { status: 404 })) } };
+  const one = await worker.fetch(new Request("https://usemagpie.ai/c/ada"), env2, ctx);
+  assert.doesNotMatch(one.headers.get("content-security-policy"), /connect-src/);
+});
+
+test("contributor card: /c/<id> serves the card in the reader's language, escaped", async () => {
+  const card = { id: "ada", name: "Ada <b>", no: 7, of: 9, n: 2, github: "ada", pic: "https://avatars.githubusercontent.com/ada?s=400", since: { v: "0.1.2", t: 2000 },
+    lines: [{ v: "0.1.2", href: "https://github.com/yetone/magpie/releases/tag/v0.1.2", t: "gateway: </script><script>alert(1)</script>" }, { v: "0.1.3", href: "javascript:alert(1)", t: "two" }] };
+  const asked = [];
+  const env = { ASSETS: { fetch: async (r) => {
+    const p = new URL(r.url).pathname;
+    asked.push(p);
+    return p === "/contributors/c/ada.json" ? Response.json(card) : new Response("nf", { status: 404 });
+  } } };
+  const get = (path, headers = {}) => worker.fetch(new Request("https://usemagpie.ai" + path, { headers }), env, ctx);
+
+  let res = await get("/c/ada");
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("Content-Security-Policy"), /script-src 'self' 'nonce-[^']+'/);
+  // the card draws no one's picture, so the page may load none from outside
+  assert.match(res.headers.get("Content-Security-Policy"), /img-src 'self' data: blob:;/);
+  assert.equal(res.headers.get("Vary"), "Accept-Language");
+  let html = await res.text();
+  assert.ok(!html.includes("avatars.githubusercontent.com"), "the page names a picture it doesn't show");
+  assert.match(html, /<html lang="en">/);
+  assert.match(html, /Ada &lt;b&gt; · magpie contributor No\. 0007/);
+  assert.ok(!html.includes("<b>"), "the name is escaped");
+  assert.ok(!html.includes("</script><script>alert"), "a line can't end the data script");
+  assert.ok(!html.includes("javascript:"), "a link that isn't https is dropped");
+  assert.match(html, /<meta property="og:image" content="https:\/\/usemagpie\.ai\/c\/ada\/og\.jpg\?lang=en&amp;v=[0-9a-f]{12}">/);
+  assert.match(html, /<meta name="twitter:card" content="summary_large_image">/);
+  // no role in the file: a builder
+  assert.ok(NAMES.builder.en.some((t) => html.includes(`<strong>${t}</strong>`)), "no title");
+  assert.equal((html.match(/<li>/g) || []).length, 2);
+
+  html = await (await get("/c/ada", { "Accept-Language": "zh-CN,zh;q=0.9" })).text();
+  assert.match(html, /<html lang="zh-CN">/);
+  assert.match(html, /magpie 第 0007 号贡献者/);
+  html = await (await get("/c/ada?lang=ja", { "Accept-Language": "zh-CN" })).text();
+  assert.match(html, /<html lang="ja">/);
+
+  res = await get("/c/Ada?lang=zh");
+  assert.equal(res.status, 301);
+  assert.equal(res.headers.get("Location"), "https://usemagpie.ai/c/ada?lang=zh");
+
+  asked.length = 0;
+  for (const path of ["/c/nobody", "/c/a%2Fb", "/c/..%5C..", "/c/%E0%A4%A"]) {
+    res = await get(path, { "Accept-Language": "zh" });
+    assert.equal(res.status, 404, path);
+    assert.match(await res.text(), /href="\/docs\/zh\/contributors"/, path);
+  }
+  assert.deepEqual(asked, ["/contributors/c/nobody.json"], "only a plain id is looked up");
+
+  res = await worker.fetch(new Request("https://usemagpie.ai/c/ada", { method: "HEAD" }), env, ctx);
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), "");
+});
+
+// WeltAn_X on X: v0.1.6280's notes, asked from an app before 0.1.6070,
+// came as one bullet per table line, header and "| --- |" among them.
+// Such an app draws no table, so it gets each row as a bullet of its own,
+// labelled with the header; an app that says tables=1 gets the table.
+// The body is v0.1.6280's, byte for byte.
+const B6280 = readFileSync(new URL("../internal/gui/tests/fixtures/notes-v0.1.6280.md", import.meta.url), "utf8");
+
+
+
+
+// tw2k on X: a release's notes are grouped by area under each kind
+// (notes.mjs). An app from before that drew each ### heading as a section
+// of its own, so an entry would lose its kind there: it gets the notes
+// with no area heading, and an app that says areas=1 gets them as written.
+
+
+// PostHog is told a page's address with its #, the links clicked and what
+// the page shows. An import link's # holds a provider's key.
